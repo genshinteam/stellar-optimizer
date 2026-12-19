@@ -1,0 +1,138 @@
+name: Sync and Deploy to GitHub Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build even if release tag matches'
+        required: false
+        default: false
+        type: boolean
+      force_clean:
+        description: 'Force clean old workflow runs now'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: pages-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  actions: write
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.release.outputs.should_build }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Check latest upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          UPSTREAM_TAG=$(gh api repos/s-naveen/stellar-optimizer/releases/latest --jq .tag_name)
+          LOCAL_TAG=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name 2>/dev/null || echo "")
+          echo "Upstream latest release: $UPSTREAM_TAG"
+          echo "Fork latest release: $LOCAL_TAG"
+          if [ "$UPSTREAM_TAG" != "$LOCAL_TAG" ] || [ "${{ inputs.force_build }}" == "true" ]; then
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
+          else
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Cleanup old workflow runs (Weekly or Forced)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DAY_OF_WEEK=$(date -u +%u)   # 7 = Sunday
+          HOUR=$(date -u +%H)          # 03 = 3 AM UTC
+          MINUTE=$(date -u +%M)        # 00-14 = first 15-min window of that hour
+
+          if [ "${{ inputs.force_clean }}" == "true" ] || { [ "$DAY_OF_WEEK" == "7" ] && [ "$HOUR" == "03" ] && [ "$MINUTE" -lt 15 ]; }; then
+            echo "Cleaning old workflow runs (keeping latest 10)..."
+            gh api --paginate "repos/${{ github.repository }}/actions/runs?per_page=100" \
+              --jq '.workflow_runs[].id' | \
+              tail -n +2 | \
+              while read -r run_id; do
+                echo "Deleting run $run_id..."
+                gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$run_id" || true
+              done
+          else
+            echo "Skipping cleanup (runs automatically Sunday 03:00 UTC or when force_clean is checked)."
+          fi
+
+  build-and-deploy:
+    needs: check-release
+    if: needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          fetch-depth: 0
+      - name: Sync main branch and release tag
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          TAG="${{ needs.check-release.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          cp .github/workflows/sync-and-deploy.yml /tmp/sync-and-deploy.yml
+          cp README.md /tmp/README.md
+
+          git remote add upstream "${{ github.server_url }}/s-naveen/stellar-optimizer.git"
+          git fetch upstream --tags --force
+          git checkout -B main "$TAG"
+
+          mkdir -p .github/workflows
+          cp /tmp/sync-and-deploy.yml .github/workflows/sync-and-deploy.yml
+          cp /tmp/README.md README.md
+
+          git add .github/workflows/sync-and-deploy.yml README.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Keep custom workflow and README on $TAG"
+          fi
+
+          git push origin main --force
+          git push origin "$TAG" --force
+
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --verify-tag --title "Stellar Optimizer $TAG" --notes "Synced from upstream release $TAG"
+          fi
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'yarn'
+      - name: Yarn install
+        run: yarn install --immutable
+      - name: Setup .env
+        run: printf '%s' "$ENVFILE" > apps/frontend/.env.local
+        env:
+          ENVFILE: ${{ vars.ENVFILE }}
+      - name: Build frontend
+        run: yarn run nx run frontend:build:production
+        env:
+          NX_URL_GITHUB_GO_CURRENT_VERSION: "${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.check-release.outputs.tag }}"
+          NX_DAEMON: false
+          NX_SHOW_DEV_COMPONENTS: false
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: 'dist/apps/frontend'
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
